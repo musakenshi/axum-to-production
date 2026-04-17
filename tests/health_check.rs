@@ -1,59 +1,144 @@
-// tests/health_check_test.rs (建议文件名)
-use std::net::TcpListener;
-use tokio::net::TcpListener as TokioTcpListener;
-// 必须引入 Tokio 的监听器
-use axum_to_production::run;
-// 确保你的 crate 名称正确
-use tracing_subscriber;
+use sqlx::{Connection, Executor, PgConnection, PgPool};
+use tokio::net::TcpListener;
+use uuid::{NoContext, Timestamp, Uuid};
+use axum_to_production::configuration::{get_configuration, DatabaseSettings};
+use axum_to_production::startup::run;
 
-// 辅助函数：用于启动测试应用
-// 注意：由于 run 函数现在是 async，spawn_app 也必须是 async
-async fn spawn_app() -> String {
-    // 1. 使用 std::net::TcpListener 绑定随机端口
-    let std_listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind random port");
-    let port = std_listener.local_addr().unwrap().port();
+pub struct TestApp {
+    pub address: String,
+    pub db_pool: PgPool,
+}
 
-    // 2. 将 std::net::TcpListener 转换为 tokio::net::TcpListener
-    // 这是 Axum 运行所必须的
-    std_listener.set_nonblocking(true).expect("Failed to set non-blocking");
-    let tokio_listener = TokioTcpListener::from_std(std_listener)
-        .expect("Failed to convert to Tokio listener");
+async fn spawn_app() -> TestApp {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("Failed to bind random port");
+    // We retrieve the port assigned to us by the OS
+    let port = listener.local_addr().unwrap().port();
+    let address = format!("http://127.0.0.1:{}", port);
 
-    // 3. 启动服务器
+    let mut configuration = get_configuration().expect("Failed to read configuration.");
+    configuration.database.database_name = Uuid::new_v7(Timestamp::now(NoContext)).to_string();
+    let connection_pool = configure_database(&configuration.database).await;
 
-    // 注意：由于 run 现在是 async，我们需要 tokio::spawn 一个异步任务
-    tokio::spawn(async move {
-        run(tokio_listener).await.expect("Application error");
+    let server_pool = connection_pool.clone();
+    let _ = tokio::spawn(async move {
+        run(listener, server_pool)
+            .await
+            .expect("Failed to run server");
     });
+    TestApp {
+        address,
+        db_pool: connection_pool,
+    }
+}
 
-    // 4. 返回可访问的地址
-    format!("http://127.0.0.1:{}", port)
+pub async fn configure_database(config: &DatabaseSettings) -> PgPool {
+    // Create database
+    let maintenance_settings = DatabaseSettings {
+        database_name: "postgres".to_string(),
+        ..config.clone()
+    };
+    let mut connection = PgConnection::connect(&maintenance_settings.connection_string())
+        .await
+        .expect("Failed to connect to Postgres");
+    connection
+        .execute(format!(r#"CREATE DATABASE "{}";"#, config.database_name).as_str())
+        .await
+        .expect("Failed to create database.");
+
+    // Migrate database
+    let connection_pool = PgPool::connect(&config.connection_string())
+        .await
+        .expect("Failed to connect to Postgres.");
+    sqlx::migrate!("./migrations")
+        .run(&connection_pool)
+        .await
+        .expect("Failed to migrate the database");
+    connection_pool
 }
 
 #[tokio::test]
 async fn health_check_works() {
-    // --- Arrange (准备阶段) ---
-    // 初始化日志记录器，这样我们在测试时可以看到 trace 里的信息
-    let _tracing = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive(tracing::Level::INFO.into()),
-        )
-        .try_init()
-        .ok(); // 忽略多次初始化错误
-
-    let address = spawn_app().await; // 注意这里要 .await
+    // Arrange
+    let app = spawn_app().await;
     let client = reqwest::Client::new();
 
-    // --- Act (执行阶段) ---
+    // Act
     let response = client
-        .get(&format!("{}/health_check", &address))
+        // Use the returned application address
+        .get(&format!("{}/health_check", &app.address))
         .send()
         .await
         .expect("Failed to execute request.");
 
-    // --- Assert (断言阶段) ---
+    // Assert
     assert!(response.status().is_success());
-    // 在 Axum 中，空的响应体长度通常为 0
     assert_eq!(Some(0), response.content_length());
+}
+
+#[tokio::test]
+async fn subscribe_returns_a_200_for_valid_form_data() {
+    // Arrange
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let body = "name=le%20guin&email=ursula_le_guin%40gmail.com";
+
+    // Act
+    let response = client
+        .post(&format!("{}/subscriptions", &app.address))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .expect("Failed to execute request.");
+
+    // Assert
+    assert_eq!(200, response.status().as_u16());
+
+    #[derive(sqlx::FromRow)]
+    struct SavedSubscription {
+        email: String,
+        name: String,
+    }
+
+    let saved: SavedSubscription = sqlx::query_as("SELECT email, name FROM subscriptions")
+        .fetch_one(&app.db_pool)
+        .await
+        .expect("Failed to fetch saved subscription.");
+
+    assert_eq!(saved.email, "ursula_le_guin@gmail.com");
+    assert_eq!(saved.name, "le guin");
+}
+
+#[tokio::test]
+async fn subscribe_returns_a_400_when_data_is_missing() {
+    // Arrange
+    let app = spawn_app().await;
+    let client = reqwest::Client::new();
+    let test_cases = vec![
+        ("name=le%20guin", "missing the email"),
+        ("email=ursula_le_guin%40gmail.com", "missing the name"),
+        ("", "missing both name and email"),
+    ];
+
+    for (invalid_body, error_message) in test_cases {
+        // Act
+        let response = client
+            .post(&format!("{}/subscriptions", &app.address))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(invalid_body)
+            .send()
+            .await
+            .expect("Failed to execute request.");
+
+        // Assert
+        assert_eq!(
+            400,
+            response.status().as_u16(),
+            // Additional customised error message on test failure
+            "The API did not fail with 400 Bad Request when the payload was {}.",
+            error_message
+        );
+    }
 }
