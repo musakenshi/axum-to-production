@@ -1,6 +1,7 @@
 use axum::{
-    extract::{rejection::FormRejection, Form, State},
-    http::StatusCode,
+    body::Bytes,
+    extract::State,
+    http::{header, StatusCode},
 };
 use chrono::Utc;
 use sqlx::PgPool;
@@ -14,11 +15,25 @@ pub struct FormData {
 
 pub async fn subscribe(
     State(pool): State<PgPool>,
-    form_result: Result<Form<FormData>, FormRejection>,
+    headers: header::HeaderMap,
+    body: Bytes,
 ) -> StatusCode {
-    let Form(form) = match form_result {
-        Ok(form) => form,
-        Err(_) => return StatusCode::BAD_REQUEST,
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    let form_data = if content_type.contains("application/json") {
+        match serde_json::from_slice::<FormData>(&body) {
+            Ok(data) => data,
+            Err(_) => return StatusCode::BAD_REQUEST,
+        }
+    } else {
+        // Fallback to form or check explicitly
+        match serde_urlencoded::from_bytes::<FormData>(&body) {
+            Ok(data) => data,
+            Err(_) => return StatusCode::BAD_REQUEST,
+        }
     };
 
     match sqlx::query(
@@ -28,8 +43,8 @@ pub async fn subscribe(
         "#,
     )
     .bind(Uuid::new_v7(Timestamp::now(NoContext)))
-    .bind(&form.email)
-    .bind(&form.name)
+    .bind(&form_data.email)
+    .bind(&form_data.name)
     .bind(Utc::now())
     .execute(&pool)
     .await
